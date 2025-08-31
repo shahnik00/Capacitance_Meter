@@ -1,0 +1,149 @@
+const int TIMER_OUT_PIN = 2; // 555 output connected to Pin 2
+                             // used to measure the period of the square wave.
+
+// These pins control which R2 resistor is selected.
+const int MUX_S0 = 4;        // CD4051B Pin 11
+const int MUX_S1 = 5;        // CD4051B Pin 10
+const int MUX_S2 = 6;        // CD4051B Pin 9
+
+const float R1_FIXED = 1000.0; 
+
+// Array of resistor values connected to pins of multiplex
+const float R2_VALUES[] = {
+  10.0e6,  // (10 MΩ) - Connected to mux X0 (Pin 13) - pF 
+  100.0e3, // (100 kΩ) - Connected to mux X1 (Pin 14) - nF 
+  10.0e3,  // (10 kΩ)  - Connected to mux X2 (Pin 15) - low µF 
+  1.0e3,   // (1 kΩ)   - Connected to mux X3 (Pin 12) - mid µF 
+  100.0    // Connected to mux X4 (Pin 1) - big µF
+};
+const int NUM_RANGES = sizeof(R2_VALUES) / sizeof(R2_VALUES[0]); // calculates number of R2 values so if we add more it still works
+
+// Minimum and maximum acceptable oscillation periods - can change bounds and mess with it to see what works
+const long MIN_MEASURABLE_PERIOD_US = 10;   // 10uS
+const long MAX_MEASURABLE_PERIOD_US = 1500000; // 1.5 secs
+
+// Timeout for the pulseIn(), if there isnt a pulse detected, pulseIn() returns 0-means 2 long period or no oscilation
+const long PULSEIN_TIMEOUT_US = 2000000; // 2 secs
+
+// estimated parasitic capacitance of circuit
+const float PARASITIC_CAPACITANCE_PF = 33.2;
+
+void setup() {
+  // Initialize for debugging and displaying results.
+  Serial.begin(9600);
+  Serial.println("Capacitance Meter Initializing...");
+
+  // Set the 555 timer output pin as an input to read the square wave.
+  pinMode(TIMER_OUT_PIN, INPUT);
+
+  // Set the mux select pins as outputs
+  pinMode(MUX_S0, OUTPUT);
+  pinMode(MUX_S1, OUTPUT);
+  pinMode(MUX_S2, OUTPUT);
+
+  Serial.println("Capacitance Meter Ready.");
+}
+
+// This function sets the select pins (A, B, C) of the mux to choose one of the 8 channels (X0-X7).
+// The 'channel' argument corresponds to the index in the R2_VALUES array.
+void setMultiplexerChannel(int channel) {
+  // The CD4051B's select pins A, B, C correspond to bits 0, 1, 2 of the channel number.
+  // A (Pin 11) is LSB, B (Pin 10) is middle, C (Pin 9) is MSB.
+
+  digitalWrite(MUX_S0, bitRead(channel, 0)); // Controls Pin A (11)
+  digitalWrite(MUX_S1, bitRead(channel, 1)); // Controls Pin B (10)
+  digitalWrite(MUX_S2, bitRead(channel, 2)); // Controls Pin C (9)
+
+  delay(10); // delay to let the multiplexer and 555 to settle? 
+}
+
+// Measures the total period of the square wave
+// Returns the period in microseconds, or a 0 if it times out
+long measureOscillationPeriod() {
+  // Measures the duration of the HIGH pulse, pulseIn() waits for the pin to go HIGH, then starts timing until it goes LOW.
+  long highTime = pulseIn(TIMER_OUT_PIN, HIGH, PULSEIN_TIMEOUT_US);
+
+  // Measure the duration of the LOW pulse.
+  // pulseIn() waits for the pin to go LOW, then starts timing until it goes HIGH.
+  long lowTime = pulseIn(TIMER_OUT_PIN, LOW, PULSEIN_TIMEOUT_US);
+
+  // If either pulse timed out, it means that there period is 2 long
+  if (highTime == 0 || lowTime == 0) {
+    return 0; // Return 0 to signal a failed measurement/timeout.
+  }
+
+  // returns total period(high+low)
+  return highTime + lowTime;
+}
+
+void loop() {
+  long measuredPeriod_us = 0;
+  float calculatedCapacitance_F = 0.0;
+  bool rangeFound = false;
+  int bestRangeIndex = -1;
+
+  Serial.println("\n--- Starting Capacitance Measurement ---");
+
+  // Iterate through R2 ranges from largest (X0) to smallest (X4).
+  for (int i = 0; i < NUM_RANGES; i++) {
+    setMultiplexerChannel(i); // Select the current R2 resistor
+    delay(20);
+
+    measuredPeriod_us = measureOscillationPeriod(); // Measure period
+
+    Serial.print("Testing R2 Index "); Serial.print(i);
+    Serial.print(" (R2 = "); Serial.print(R2_VALUES[i]); Serial.print(" Ohms)");
+    Serial.print(", Measured Period = "); Serial.print(measuredPeriod_us);
+    Serial.println(" us");
+
+    // Check if the measured period is within the acceptable range
+    if (measuredPeriod_us >= MIN_MEASURABLE_PERIOD_US && measuredPeriod_us <= MAX_MEASURABLE_PERIOD_US) {
+      bestRangeIndex = i;
+      rangeFound = true;
+      break; // Found range, exit the loop
+    }
+
+    delay(50);
+  }
+
+  if (rangeFound && bestRangeIndex != -1) {
+    float selectedR2 = R2_VALUES[bestRangeIndex];
+    delay(20);
+    measuredPeriod_us = measureOscillationPeriod();
+
+    if (measuredPeriod_us > 0) {
+      calculatedCapacitance_F = (float)measuredPeriod_us * 1e-6 / (0.693 * (R1_FIXED + 2 * selectedR2));
+
+      // Apply parasitic capacitance compensation for pF capacitors
+      if (bestRangeIndex == 0) { 
+          float calculated_pF = calculatedCapacitance_F * 1e12;
+          calculated_pF -= PARASITIC_CAPACITANCE_PF;
+          if (calculated_pF < 0) calculated_pF = 0;
+          calculatedCapacitance_F = calculated_pF * 1e-12;
+      }
+
+      Serial.print("Final R2 Range (Index "); Serial.print(bestRangeIndex);
+      Serial.print("): "); Serial.print(selectedR2); Serial.println(" Ohms");
+      Serial.print("Final Measured Period: "); Serial.print(measuredPeriod_us); Serial.println(" us");
+      Serial.print("Calculated Capacitance: ");
+
+      if (calculatedCapacitance_F < 1e-9) {
+        Serial.print(calculatedCapacitance_F * 1e12);
+        Serial.println(" pF");
+      } else if (calculatedCapacitance_F < 1e-6) {
+        Serial.print(calculatedCapacitance_F * 1e9);
+        Serial.println(" nF");
+      } else {
+        Serial.print(calculatedCapacitance_F * 1e6);
+        Serial.println(" uF");
+      }
+    } else {
+      Serial.println("Measurement failed");
+    }
+  } else {
+    Serial.println("Couldnt find a range for capacitance measurement.");
+    Serial.println("Capacitor might be outside the measurable range");
+  }
+
+  delay(2000);
+}
